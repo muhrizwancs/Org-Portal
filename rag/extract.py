@@ -65,17 +65,68 @@ def _docx(data):
     return [(None, "\n".join(paras))], ""
 
 
-def chunk_pages(pages, size=80, step=60, max_chunks=600):
-    """Sliding word windows (size words, moving `step`), so each chunk is small enough to match one question."""
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
+
+
+def _units(text):
+    """Split page text into sentence-sized units: line breaks and sentence ends are natural boundaries."""
+    units = []
+    for line in re.split(r"\r?\n+", text):
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            units.extend(u for u in _SENTENCE_END.split(line) if u.strip())
+    return units
+
+
+def chunk_pages_report(pages, size=80, step=60, max_chunks=600):
+    """Split pages into chunks of about `size` words that start and end on sentence/line boundaries.
+
+    The last unit of a chunk is repeated at the start of the next one (overlap), so an answer that sits on
+    a boundary can still be found. A single unit longer than `size` words falls back to word windows
+    (`size` words, moving `step`). Returns (chunks, truncated); truncated is True when `max_chunks` was
+    reached and later text was NOT indexed, so callers can tell the admin instead of hiding it.
+    """
     chunks = []
     for page, text in pages:
-        words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
-        i = 0
-        while words and i < len(words):
-            chunks.append({"page": page, "text": " ".join(words[i:i + size])})
-            if len(chunks) >= max_chunks:
-                return chunks
-            if i + size >= len(words):
-                break
-            i += step
-    return chunks
+        buf, buf_words = [], 0
+
+        def flush():
+            nonlocal buf, buf_words
+            if buf:
+                chunks.append({"page": page, "text": " ".join(buf)})
+            buf, buf_words = [], 0
+
+        for unit in _units(text):
+            words = unit.split(" ")
+            if len(words) > size:                      # a very long unit: plain word windows
+                flush()
+                i = 0
+                while i < len(words):
+                    chunks.append({"page": page, "text": " ".join(words[i:i + size])})
+                    if i + size >= len(words):
+                        break
+                    i += step
+            else:
+                if buf and buf_words + len(words) > size:
+                    carry = buf[-1]
+                    flush()
+                    if len(carry.split(" ")) + len(words) <= size:
+                        buf, buf_words = [carry], len(carry.split(" "))
+                buf.append(unit)
+                buf_words += len(words)
+            if len(chunks) > max_chunks:
+                return chunks[:max_chunks], True
+        flush()
+        if len(chunks) > max_chunks:
+            return chunks[:max_chunks], True
+    return chunks, False
+
+
+def chunk_pages(pages, size=80, step=60, max_chunks=600):
+    """Same as chunk_pages_report, returning only the chunks."""
+    return chunk_pages_report(pages, size, step, max_chunks)[0]
+
+
+def truncation_note(chunk_count, max_chunks=600):
+    return (f"Only the first {chunk_count} text pieces were indexed (limit {max_chunks}); "
+            "later content in this file is not searchable by the assistant. Split the file to index all of it.")

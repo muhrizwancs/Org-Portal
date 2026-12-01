@@ -1,6 +1,8 @@
 """Org Portal - Flask + MongoDB Atlas. Start with:  python app.py"""
 import os
 import sys
+import logging
+from logging.handlers import RotatingFileHandler
 
 from dotenv import load_dotenv
 
@@ -15,7 +17,7 @@ import core                                                     # noqa: E402
 from core import fail, hash_pw, next_employee_id, now          # noqa: E402
 from permissions import UPGRADE_GRANTS                          # noqa: E402
 from role_presets import PREDEFINED_JOB_ROLES                   # noqa: E402
-from rag.extract import chunk_pages, extract_pages              # noqa: E402
+from rag.extract import chunk_pages_report, extract_pages, truncation_note              # noqa: E402
 from rag.seed_documents import SEED_DOCUMENTS                   # noqa: E402
 from rag.seed_knowledge import SEED, SEED_VERSION               # noqa: E402
 from routes import admin, auth_users, chat, content, work       # noqa: E402
@@ -27,6 +29,19 @@ MAX_JSON_BYTES = 200 * 1024
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_path="")
 app.json.sort_keys = False
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+
+# Keep application logs bounded and avoid logging request or conversation contents.
+_log_dir = os.path.join(BASE, "logs")
+os.makedirs(_log_dir, exist_ok=True)
+_file_handler = RotatingFileHandler(
+    os.path.join(_log_dir, "application.log"), maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+)
+_file_handler.setLevel(logging.INFO)
+_file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"
+))
+app.logger.setLevel(logging.INFO)
+app.logger.addHandler(_file_handler)
 for _bp in (auth_users.bp, chat.bp, content.bp, work.bp, admin.bp):
     app.register_blueprint(_bp)
 
@@ -37,6 +52,28 @@ def limit_json_size():
     # only document uploads (multipart) may be large; JSON bodies stay small
     if request.mimetype == "application/json" and (request.content_length or 0) > MAX_JSON_BYTES:
         return fail("That request is too large.", 413)
+
+
+@app.after_request
+def security_headers(resp):
+    """Cheap, safe browser protections for every response."""
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    if request.path.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-store")     # API answers are per-person
+    return resp
+
+
+@app.get("/api/health")
+def health():
+    """Liveness + database check for deployment platforms. Reveals nothing about data or configuration."""
+    try:
+        core.db.users.count_documents({"role": "admin"})
+        return {"status": "ok"}
+    except Exception:  # noqa: BLE001
+        app.logger.error("Health check: database not reachable")
+        return {"status": "unavailable"}, 503
 
 
 @app.get("/")
@@ -58,11 +95,32 @@ def server_error(e):
         if e.code == 413 and request.path.startswith("/api/"):
             return fail(f"That file is too large. The limit is {MAX_UPLOAD_MB} MB.", 413)
         return fail(e.description, e.code) if request.path.startswith("/api/") else e
-    app.logger.exception(e)
+    # Exception messages and traceback formatting can expose request-derived values.
+    app.logger.error("Unhandled application exception error_type=%s", type(e).__name__)
     return fail("Something went wrong on the server.", 500)
 
 
 # ---------------------------------------------------------------- startup
+def check_config(env=None):
+    """Return (errors, warnings) about unsafe settings. Errors stop the server from starting."""
+    env = os.environ if env is None else env
+    errors, warnings = [], []
+    uri = env.get("MONGODB_URI", "")
+    if not uri or "<password>" in uri or "<cluster>" in uri:
+        errors.append("MONGODB_URI is not set. Paste your MongoDB Atlas connection string into .env.")
+    secret = env.get("JWT_SECRET", "")
+    if not secret or secret.startswith("change-me") or secret == "dev-secret":
+        errors.append("JWT_SECRET is missing or still the default. Set a long random value in .env "
+                      "(for example: python -c \"import secrets; print(secrets.token_urlsafe(48))\").")
+    elif len(secret) < 32:
+        errors.append("JWT_SECRET is too short. Use at least 32 random characters.")
+    if env.get("ADMIN_PASSWORD", "ChangeMe123!") == "ChangeMe123!":
+        warnings.append("ADMIN_PASSWORD is the default. Change it, or change the admin password after the first login.")
+    if env.get("HOST", "127.0.0.1") not in ("127.0.0.1", "localhost"):
+        warnings.append("HOST exposes the app on the network. Put it behind HTTPS (reverse proxy) and use gunicorn.")
+    return errors, warnings
+
+
 def sync_seed_knowledge(db):
     """Load the built-in knowledge on first start; refresh/extend it when SEED_VERSION goes up.
     Entries typed in by an admin (system=False) are never changed."""
@@ -119,7 +177,9 @@ def sync_seed_documents(db, fs):
             "uploadedBy": "system", "uploadedByName": "Built-in sample", "createdAt": stamp, "updatedAt": stamp,
         })
         pages, note = extract_pages(filename, data)
-        chunks = chunk_pages(pages)
+        chunks, truncated = chunk_pages_report(pages)
+        if truncated:
+            note = truncation_note(len(chunks))
         if chunks:
             db.doc_chunks.insert_many([
                 {"docId": result.inserted_id, "page": chunk["page"], "n": index, "text": chunk["text"]}
@@ -171,6 +231,10 @@ def init_db(client=None, db_name=None):
     db.notifications.create_index([("userId", 1), ("createdAt", -1)])
     db.questions.create_index("createdAt")
     db.doc_chunks.create_index("docId")
+    db.knowledge.create_index([("status", 1), ("audience", 1)])
+    db.documents.create_index("department")
+    db.announcements.create_index("department")
+    db.feedback.create_index([("userId", 1), ("messageId", 1)])
     db.requests.create_index([("userId", 1), ("createdAt", -1)])
 
     if db.users.find_one({"role": "admin"}) is None:
@@ -190,12 +254,15 @@ def init_db(client=None, db_name=None):
 
 
 if __name__ == "__main__":
-    uri = os.getenv("MONGODB_URI", "")
-    if not uri or "<password>" in uri or "<cluster>" in uri:
-        print("\n[!] Open the .env file and paste your MongoDB Atlas connection string into MONGODB_URI.\n")
+    errors, warnings = check_config()
+    for w in warnings:
+        print(f"[!] {w}")
+    if errors:
+        print()
+        for e in errors:
+            print(f"[x] {e}")
+        print()
         sys.exit(1)
-    if core.SECRET.startswith("change-me") or core.SECRET == "dev-secret":
-        print("[!] JWT_SECRET is still the default. Set a long random value in .env before real use.")
     try:
         init_db()
         print("Connected to MongoDB.")

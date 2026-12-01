@@ -15,15 +15,19 @@ from permissions import DEFAULT_PERMS, PERMS
 
 bp = Blueprint("auth_users", __name__)
 
-# ---- tiny login throttle (per IP, in memory) ----
+# ---- tiny login throttle (in memory, per worker): by IP and by account, so guessing one account from many
+# addresses is slowed as well as guessing many accounts from one address ----
 _fails = defaultdict(deque)
+MAX_FAILS, WINDOW_SECONDS = 10, 300
 
 
-def throttled(ip):
-    q = _fails[ip]
-    while q and time.time() - q[0] > 300:
+def throttled(key):
+    q = _fails[key]
+    while q and time.time() - q[0] > WINDOW_SECONDS:
         q.popleft()
-    return len(q) >= 10
+    if not q:
+        _fails.pop(key, None)
+    return len(q) >= MAX_FAILS
 
 
 def app_config():
@@ -35,17 +39,20 @@ def app_config():
 @bp.post("/api/auth/login")
 def login():
     d = request.get_json(silent=True) or {}
-    ip = request.remote_addr or "?"
-    if throttled(ip):
-        return fail("Too many failed attempts. Try again in a few minutes.", 429)
+    ip = "ip:" + (request.remote_addr or "?")
     email = str(d.get("email") or "").lower().strip()
+    acct = "acct:" + email[:254]
+    if throttled(ip) or throttled(acct):
+        return fail("Too many failed attempts. Try again in a few minutes.", 429)
     u = core.db.users.find_one({"email": email})
     if not u or not check_password_hash(u["passwordHash"], str(d.get("password") or "")):
         _fails[ip].append(time.time())
+        _fails[acct].append(time.time())
         return fail("Email or password is incorrect.", 401)
     if not u.get("active", True):
         return fail("This account is disabled. Contact the admin.", 403)
     _fails.pop(ip, None)
+    _fails.pop(acct, None)
     remember = bool(d.get("remember"))
     exp = now() + (LONG_SESSION if remember else SHORT_SESSION)
     token = jwt.encode({"sub": str(u["_id"]), "exp": exp}, SECRET, algorithm="HS256")

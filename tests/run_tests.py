@@ -595,5 +595,130 @@ before = db.knowledge.count_documents({})
 portal.sync_seed_knowledge(db)
 check("seed refresh does not duplicate or touch admin-written entries", db.knowledge.count_documents({}) == before and db.knowledge.find_one({"title": "Parking rules"})["system"] is False)
 
+# ===================================================================== maturity: caching, queries, hardening
+print("\nRetrieval caching and selective queries")
+import bson                                                    # noqa: E402
+from rag import engine as rag_engine                           # noqa: E402
+from rag.chunk_cache import ChunkCache, chunk_cache            # noqa: E402
+from rag.extract import chunk_pages_report                     # noqa: E402
+from routes import auth_users as auth_routes, chat as chat_routes  # noqa: E402
+
+DOC_PERMS = ["view_dashboard", "view_tasks", "view_announcements", "access_documents", "chat_history"]
+eve = mk_user(A, "Eve IT", "eve@org.com", "IT", DOC_PERMS)
+frank = mk_user(A, "Frank HR", "frank@org.com", "HR", DOC_PERMS)
+EVE, FRANK = login("eve@org.com", "Password123!"), login("frank@org.com", "Password123!")
+
+c, d, _ = upload(A, "Zebra Policy", "all", "zebra.txt", b"The zebra protocol requires quarterly crimson badges for every visitor.", ctype="text/plain")
+zebra = d["document"]["id"]
+r = ask(EVE, "what does the zebra protocol require")
+check("new company-wide document is found", "crimson badges" in r["answer"], r["answer"][:120])
+r2 = ask(EVE, "what does the zebra protocol require")
+check("repeat question gives the same answer from cache", r2["answer"] == r["answer"])
+check("chunk cache holds the document after the first question", chunk_cache.stats()["documents"] >= 1)
+
+c, d, _ = call("PATCH", f"/api/admin/documents/{zebra}", A, data={
+    "title": "Zebra Policy", "department": "all", "category": "Policy",
+    "file": (io.BytesIO(b"The zebra protocol now requires monthly emerald passes."), "zebra.txt", "text/plain")},
+    content_type="multipart/form-data")
+r = ask(EVE, "what does the zebra protocol require")
+check("replaced file is reflected immediately (no stale cached chunks)", "emerald passes" in r["answer"] and "crimson" not in r["answer"], r["answer"][:120])
+
+call("PATCH", f"/api/admin/documents/{zebra}", A, data={"title": "Zebra Policy", "department": "HR", "category": "Policy"},
+     content_type="multipart/form-data")
+r = ask(EVE, "what does the zebra protocol require")
+check("document moved to another department is hidden at once (cache cannot leak it)", "emerald" not in r["answer"] and r["confidence"] == 0, r["answer"][:120])
+r = ask(FRANK, "what does the zebra protocol require")
+check("the department that owns it still finds it", "emerald passes" in r["answer"])
+
+call("DELETE", f"/api/admin/documents/{zebra}", A)
+r = ask(FRANK, "what does the zebra protocol require")
+check("deleted document is gone for everyone immediately", "emerald" not in r["answer"])
+
+# the term cache keys on text, never holds personal records, and never changes scores
+before = rag_engine.cache_stats()["misses"]
+ask(EVE, "what is my role")
+ask(EVE, "what is my role")
+keys = " ".join(rag_engine._CACHE.keys())
+check("personal records (name, email) are never stored in the shared cache", "eve@org.com" not in keys and "Eve IT" not in keys)
+rag_engine.clear_cache()
+u = db.users.find_one({"email": "eve@org.com"})
+k = list(db.knowledge.find({"status": "approved", "audience": "all"}))
+cold = rag_engine.answer("how do I reset my password", u, k)
+warm = rag_engine.answer("how do I reset my password", u, k)
+check("cached and uncached scoring give identical answers", cold["answer"] == warm["answer"] and cold["confidence"] == warm["confidence"])
+check("second pass hits the cache", rag_engine.cache_stats()["hits"] > 0)
+
+# chunk cache unit: a new version re-reads the chunks
+cc, fake_doc = ChunkCache(max_chunks=1000), {"_id": bson.ObjectId(), "version": 1, "chunkCount": 1, "indexed": True}
+db.doc_chunks.insert_one({"docId": fake_doc["_id"], "page": 1, "n": 0, "text": "old text"})
+check("chunk cache reads from the database first", cc.get_many(db, [fake_doc])[fake_doc["_id"]][0]["text"] == "old text")
+db.doc_chunks.update_one({"docId": fake_doc["_id"]}, {"$set": {"text": "new text"}})
+check("same version is served from the cache", cc.get_many(db, [fake_doc])[fake_doc["_id"]][0]["text"] == "old text")
+check("new version is re-read", cc.get_many(db, [{**fake_doc, "version": 2}])[fake_doc["_id"]][0]["text"] == "new text")
+small = ChunkCache(max_chunks=100)
+for i in range(3):
+    did = bson.ObjectId()
+    db.doc_chunks.insert_many([{"docId": did, "page": None, "n": n, "text": f"t{n}"} for n in range(60)])
+    small.get_many(db, [{"_id": did, "version": 1, "chunkCount": 60, "indexed": True}])
+check("chunk cache stays within its size limit", small.stats()["chunks"] <= 100)
+
+# only what retrieval needs is read from MongoDB
+check("non-approved and admin-only knowledge is not even loaded for users",
+      all(x["status"] == "approved" and x.get("audience", "all") != "admin" for x in chat_routes.knowledge_for({"role": "user"})))
+check("admins also load admin-audience knowledge", any(x.get("audience") == "admin" for x in chat_routes.knowledge_for({"role": "admin"})))
+seen, orig_find = [], db.users.find
+db.users.find = lambda flt=None, projection=None: (seen.append((flt, projection)), orig_find(flt, projection))[1]
+ask(A, "who are the users")
+db.users.find = orig_find
+scans = [p for f, p in seen if not f]          # whole-collection reads (the organization overview)
+check("admin chat reads accounts with a projection that excludes password hashes",
+      len(scans) == 1 and scans[0] and "passwordHash" not in scans[0] and "email" not in scans[0], seen)
+
+print("\nChunking")
+txt = "Alpha rule applies here. Beta rule applies there! Is gamma rule optional? Delta rule is final. " * 40
+ch, truncated = chunk_pages_report([(1, txt)], size=30, step=20)
+check("chunks start and end on sentence boundaries", all(c["text"].rstrip()[-1] in ".!?" and c["text"][0].isupper() for c in ch))
+check("chunks stay near the size limit", max(len(c["text"].split()) for c in ch) <= 30)
+check("consecutive chunks overlap by a sentence", ch[0]["text"].split(". ")[-1] in ch[1]["text"] or ch[0]["text"][-12:] in ch[1]["text"])
+ch, truncated = chunk_pages_report([(1, txt)], size=30, step=20, max_chunks=3)
+check("truncation is reported, not hidden", truncated and len(ch) == 3)
+ch_all, truncated = chunk_pages_report([(1, txt)], size=30, step=20, max_chunks=10_000)
+check("no truncation flag when everything fits", not truncated)
+check("pages keep their page numbers", {c["page"] for c in chunk_pages_report([(1, "One. Two."), (2, "Three. Four.")])[0]} == {1, 2})
+big = " ".join(f"Sentence {i} states a distinct fact number {i}." for i in range(9000)).encode()
+c, d, _ = upload(A, "Huge file", "all", "huge.txt", big, ctype="text/plain")
+check("a file over the chunk limit tells the admin that part is not indexed",
+      c == 201 and d["document"]["chunkCount"] == 600 and "not searchable" in d["document"].get("indexNote", ""), d["document"].get("indexNote"))
+call("DELETE", f"/api/admin/documents/{d['document']['id']}", A)
+
+print("\nHardening")
+c, d, r_ = call("GET", "/api/health")
+check("health endpoint reports ok without auth", c == 200 and d.get("status") == "ok")
+check("security headers are set", r_.headers.get("X-Content-Type-Options") == "nosniff" and r_.headers.get("X-Frame-Options") == "DENY")
+c, d, r_ = call("GET", "/api/me", EVE)
+check("API responses are not cached by browsers or proxies", "no-store" in (r_.headers.get("Cache-Control") or ""))
+
+errs, warns = portal.check_config({"MONGODB_URI": "mongodb+srv://u:p@c.example.net/db", "JWT_SECRET": "x" * 40, "ADMIN_PASSWORD": "Str0ng-and-unique!"})
+check("a safe configuration passes the startup check", not errs and not warns, (errs, warns))
+errs, _ = portal.check_config({"MONGODB_URI": "mongodb+srv://u:p@c.example.net/db", "JWT_SECRET": "change-me-to-a-long-random-string"})
+check("default JWT secret stops startup", any("JWT_SECRET" in e for e in errs))
+errs, _ = portal.check_config({"MONGODB_URI": "mongodb+srv://u:p@c.example.net/db", "JWT_SECRET": "short"})
+check("short JWT secret stops startup", any("too short" in e for e in errs))
+errs, _ = portal.check_config({"MONGODB_URI": "mongodb+srv://<username>:<password>@<cluster>/db", "JWT_SECRET": "x" * 40})
+check("placeholder database string stops startup", any("MONGODB_URI" in e for e in errs))
+_, warns = portal.check_config({"MONGODB_URI": "mongodb+srv://u:p@c/db", "JWT_SECRET": "x" * 40})
+check("default admin password is flagged", any("ADMIN_PASSWORD" in w for w in warns))
+
+auth_routes._fails.clear()
+for _ in range(auth_routes.MAX_FAILS):
+    call("POST", "/api/auth/login", json={"email": "eve@org.com", "password": "wrong-password"})
+c, _, _ = call("POST", "/api/auth/login", json={"email": "eve@org.com", "password": "Password123!"})
+check("repeated failures lock guessing, even with the right password", c == 429)
+auth_routes._fails.clear()
+auth_routes._fails["acct:other@org.com"].extend([__import__("time").time()] * auth_routes.MAX_FAILS)
+c, _, _ = call("POST", "/api/auth/login", json={"email": "eve@org.com", "password": "Password123!"})
+check("one account's failures do not lock other accounts", c == 200)
+auth_routes._fails.clear()
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

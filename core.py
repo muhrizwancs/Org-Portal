@@ -242,7 +242,9 @@ def visible_documents(user):
     role = db.job_roles.find_one({"_id": user.get("jobRoleId"), "active": {"$ne": False}}) if user.get("jobRoleId") else None
     role_id = role["_id"] if role else None
     out = []
-    for d in db.documents.find().sort("createdAt", -1):
+    # Department scope is applied by MongoDB; the job-role rule below is the final gate in Python.
+    query = {} if is_admin(user) else {"department": {"$in": ["all", "", dept, None]}}
+    for d in db.documents.find(query).sort("createdAt", -1):
         if is_admin(user):
             out.append(d)
             continue
@@ -258,7 +260,8 @@ def visible_documents(user):
 def visible_announcements(user):
     dept = user.get("department") or ""
     out = []
-    for a in db.announcements.find().sort("createdAt", -1):
+    query = {} if is_admin(user) else {"department": {"$in": ["all", "", dept, None]}}
+    for a in db.announcements.find(query).sort("createdAt", -1):
         if is_admin(user) or a.get("department", "all") in ("all", "", dept):
             out.append(a)
     out.sort(key=lambda a: (not a.get("pinned"), -as_utc(a["createdAt"]).timestamp()))

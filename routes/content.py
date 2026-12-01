@@ -7,7 +7,8 @@ from werkzeug.utils import secure_filename
 import core
 import constants as C
 from core import (auth_required, fail, iso, notify, now, oid, recipients, visible_announcements, visible_documents)
-from rag.extract import chunk_pages, extract_pages
+from rag.chunk_cache import chunk_cache
+from rag.extract import chunk_pages_report, extract_pages, truncation_note
 
 bp = Blueprint("content", __name__)
 
@@ -164,11 +165,14 @@ def _meta_fields(form, allow_inactive_roles=False):
 def _index(doc_id, filename, data):
     """Extract text, split into chunks and store them. Returns (indexed, note, chunk_count)."""
     core.db.doc_chunks.delete_many({"docId": doc_id})
+    chunk_cache.invalidate(doc_id)
     pages, note = extract_pages(filename, data)
-    chunks = chunk_pages(pages)
+    chunks, truncated = chunk_pages_report(pages)
     if chunks:
         core.db.doc_chunks.insert_many([{"docId": doc_id, "page": c["page"], "n": i, "text": c["text"]}
                                         for i, c in enumerate(chunks)])
+    if truncated:
+        note = truncation_note(len(chunks))
     return bool(chunks), note, len(chunks)
 
 
@@ -240,5 +244,6 @@ def delete_document(did):
         except Exception:  # noqa: BLE001
             pass
         core.db.doc_chunks.delete_many({"docId": d["_id"]})
+        chunk_cache.invalidate(d["_id"])
         core.db.documents.delete_one({"_id": d["_id"]})
     return jsonify(ok=True)

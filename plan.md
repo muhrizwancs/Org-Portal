@@ -1,209 +1,162 @@
-# Context Optimization Plan
+# Context Optimization Plan (revised after system maturity work)
 
-**Project:** RAG Organization Portal\
-**Branch noted in project progress:** `feat/context-optimization`\
-**Stack:** Flask, MongoDB Atlas, Python-based TF-IDF-style retrieval,
-GridFS\
-**Status:** Proposed --- no context-optimization code changes confirmed
-in this review
+**Project:** RAG Organization Portal
+**Branch:** `feat/context-optimization`
+**Stack:** Flask, MongoDB Atlas (GridFS for files), in-process TF-IDF-style retrieval, plain HTML/JS UI
+**Status:** Maturity phase complete. The plan below is rebuilt on measured results from the improved system.
 
 ## 1. Goal
 
-Make the assistant faster and more efficient by avoiding repeated
-processing and unnecessary MongoDB reads, while keeping answers
-relevant, current, source-traceable and restricted to the user's
-permissions.
+Make the assistant fast, safe and measurable: avoid repeated processing and unnecessary MongoDB reads, while
+keeping answers relevant, current, source-traceable and restricted to what each person is allowed to see.
 
-## 2. Current implementation
+## 2. What changed in the maturity phase
 
-The review focused on `rag/engine.py`, `rag/extract.py`,
-`routes/chat.py`, `core.py`, `app.py`, `tests/run_tests.py`, `README.md`
-and `optimization-progress.md`.
+The first version of this plan was a proposal based on code review. Before planning further, the system was
+measured, improved and re-measured.
 
-### Main findings
+### 2.1 Baseline (before any change)
 
-1.  **Repeated retrieval computation --- `rag/engine.py`:** Every call
-    to `answer()` tokenizes the complete assembled corpus, rebuilds
-    document frequency and IDF values, and embeds every document again
-    before scoring it.
-2.  **Repeated database loading --- `routes/chat.py`:** Each chat
-    request loads all knowledge records. Admin requests also load all
-    user records. `rag_context()` loads visible documents and then
-    retrieves their chunks.
-3.  **Python-side visibility filtering --- `core.py`:**
-    `visible_documents()` and `visible_announcements()` read collections
-    and filter/sort records in Python. This may become costly as those
-    collections grow.
-4.  **Document chunking --- `rag/extract.py`:** Files are split into
-    fixed 80-word windows with a 60-word step (about 20 words overlap),
-    with a maximum of 600 chunks. The cap can omit later content.
-5.  **Live and static data are mixed:** Approved knowledge and uploaded
-    document chunks are relatively stable; profiles, manager details,
-    assignments and announcements can change and should remain fresh.
-6.  **Existing security boundary:** Knowledge audience filtering and
-    document/announcement visibility are applied before retrieval. These
-    controls must not be weakened by caching or query changes.
-7.  **Existing test baseline:** `optimization-progress.md` records 168
-    tests passed and 0 failed, including access-control and document
-    update/deletion checks. Re-run the suite before implementation to
-    confirm the current baseline.
+| Measure | Result |
+|---|---|
+| Existing tests | 168 passed, 0 failed |
+| Retrieval quality (22-question set, 5 job roles) | documents 12/12, profile 4/4, refusals 2/2 |
+| Unauthorized retrievals | 0 |
+| Latency, sample library (24 chunks) | p50 3.3 ms |
+| Latency, 6,024 chunks | **p50 640.9 ms, p95 749.0 ms** |
 
-## 3. Recommended implementation
+The finding: quality was already good, but every question re-tokenized and re-embedded the whole authorized
+corpus and re-read every chunk from the database, so cost grew with library size.
 
-### Phase 1 --- Confirm baseline and trace the flow
+### 2.2 Changes made
 
--   Confirm the active branch and clean working tree.
--   Run `python tests/run_tests.py` and `python rag/selftest.py`.
--   Trace `/api/chat` → `rag_context()` → `answer()` and document the
-    data sources and permission checks.
--   Record representative questions, returned sources, response time,
-    number of documents/chunks processed and context size.
+| # | Change | Files | Why |
+|---|---|---|---|
+| 1 | Evaluation harness: fixed questions, five job roles, ground-truth access check, latency p50/p95, optional `--scale` | `rag/evaluate.py` | Every later change is measured, not guessed. |
+| 2 | Term cache for shared text, keyed by exact text. Personal records are never cached. IDF is still computed per question. Documents sharing no term with the question skip scoring. | `rag/engine.py` | Removes repeated tokenization. Same scores as before (tested), nothing can be stale because an edited text is a new key. |
+| 3 | Version-stamped chunk cache. Visibility is computed fresh from MongoDB each request; the cache only supplies chunks of documents the person may see. | `rag/chunk_cache.py`, `routes/chat.py`, `routes/content.py` | Removes repeated chunk reads. Replace, move or delete a document and the change shows on the next question (tested). |
+| 4 | Selective MongoDB reads: approved knowledge by audience, projections, department scope in the query. Job-role check stays in Python as the final gate. | `routes/chat.py`, `core.py` | Less data loaded. Admin chat no longer loads password hashes. |
+| 5 | Sentence/line-aware chunks with one sentence of overlap; page numbers kept. The 600-chunk limit is reported on the document instead of silently dropping text. | `rag/extract.py`, `routes/content.py`, `app.py` | Cleaner, more readable citations; admins can see when a file was only partly indexed. |
+| 6 | Startup refuses a missing, default or short `JWT_SECRET` or a placeholder database string; warns on the default admin password. | `app.py` | Unsafe defaults can no longer reach a running server. |
+| 7 | Login throttle by IP **and** by account. | `routes/auth_users.py` | Slows guessing one account from many addresses. |
+| 8 | Security headers, `no-store` on API responses, `/api/health`, `wsgi.py` + `requirements-prod.txt` (gunicorn). | `app.py`, `wsgi.py` | Deployment readiness. |
+| 9 | Indexes on knowledge, documents, announcements, feedback. | `app.py` | Supports the new queries. |
+| 10 | 34 new tests (cache freshness, no leakage after visibility change, password hashes not loaded, chunking, truncation, throttle, config checks). | `tests/run_tests.py` | Locks in the security properties of the optimizations. |
 
-**Deliverable:** Baseline notes and a simple retrieval-flow diagram.
+### 2.3 Result (after)
 
-### Phase 2 --- Reduce repeated retrieval computation (highest priority)
+| Measure | Before | After |
+|---|---|---|
+| Tests | 168 passed | **202 passed, 0 failed** |
+| Retrieval quality | 12/12, 4/4, 2/2 | 12/12, 4/4, 2/2 (unchanged) |
+| Unauthorized retrievals | 0 | 0 |
+| Latency, 6,024 chunks | p50 640.9 ms, p95 749.0 ms | **p50 51.3 ms, p95 79.7 ms** (about 12x faster) |
 
--   Separate reusable preparation from per-question work.
--   Cache tokenized representations for unchanged approved knowledge
-    entries and document chunks.
--   Keep query tokenization and query-time scoring per request.
--   Do not cache user-specific live records such as profiles, manager
-    details or assignments across users.
--   Only cache full vectors/IDF statistics when the exact corpus and its
-    version are known to be identical; otherwise calculate corpus
-    statistics for the current authorized corpus.
--   Invalidate or rebuild affected cached data when knowledge or
-    documents are added, edited, deleted, approved/rejected, or their
-    visibility changes.
+**Honest limits of these numbers:** they were measured against the in-memory MongoDB stand-in used by the tests,
+so real Atlas network time is not included (the chunk cache should help more there, but this is not measured yet).
+The question set is small (22 questions) and uses the sample library.
 
-**Deliverable:** A small indexing/cache component with explicit
-versioning and invalidation.
+## 3. Current architecture (after changes)
 
-**Success check:** Unchanged static text is not tokenized repeatedly for
-every question, and updated or restricted content is reflected
-immediately according to the chosen refresh strategy.
+```
+POST /api/chat
+  auth (fresh user record from MongoDB)
+  -> knowledge_for(user)      approved + audience, projected fields
+  -> rag_context(user)
+       visible documents      department filter in MongoDB, job-role check in Python
+       visible announcements  department filter in MongoDB
+       chunks                 chunk cache (stamped by document version), only for visible documents
+  -> answer()
+       build corpus: personal live records (never cached) + shared text (term cache)
+       per-question IDF over the authorized corpus, cosine score, department weighting
+       threshold + top-3, citations (file, page)
+  -> log analytics + save chat history if permitted
+```
 
-### Phase 3 --- Reduce unnecessary MongoDB work
+Security boundary (unchanged): access rules are applied before retrieval; caches only hold shared text and are
+only asked for content the person is already allowed to see.
 
--   Review the queries in `routes/chat.py` and the visibility helpers in
-    `core.py`.
--   Fetch only approved knowledge records that the current user can
-    access, rather than loading every knowledge record and filtering
-    later.
--   For admins, fetch only fields needed to build the organization
-    overview.
--   Use MongoDB projections to avoid retrieving unused fields.
--   Review whether document and announcement visibility filters can
-    safely be expressed in MongoDB queries instead of loading entire
-    collections.
--   Keep a final authorization check in the application; database
-    filtering is an optimization, not a replacement for access control.
--   Retain and review existing indexes, including `doc_chunks.docId`;
-    add indexes only after checking actual query patterns.
+## 4. Revised roadmap
 
-**Deliverable:** More selective queries and before/after query-volume
-measurements.
+Each phase ends with the evaluation harness (`python rag/evaluate.py --scale 40`) and the full test suite.
 
-### Phase 4 --- Improve document chunking and indexing
+### Phase A: Strengthen the evidence (next, highest priority)
+- Grow the question set from 22 to 60+, including paraphrased questions, multi-word policy terms, questions that
+  span two documents, and questions each role must be refused. Include at least one HR, IT and Finance document the
+  other departments must not see.
+- Run against a real Atlas cluster (free tier) and record end-to-end p50/p95, number of documents read and chunks
+  loaded, with cold and warm caches.
+- Record a retrieval-flow diagram for the report.
 
--   Test paragraph-aware chunk boundaries against the current 80/60
-    word-window approach.
--   Preserve document ID, filename, page, chunk index and document
-    version on every chunk.
--   Make the 600-chunk limit visible; do not silently imply that a
-    truncated document was fully indexed.
--   Ensure document replacement/deletion removes or refreshes its old
-    chunks.
--   Test PDF, DOCX, TXT, MD and CSV extraction, including empty,
-    malformed, very large and scanned files.
+**Deliverable:** A baseline table measured on Atlas, plus an expanded question set checked into `rag/evaluate.py`.
 
-**Deliverable:** Tested chunking/indexing behaviour with reliable source
-metadata.
+### Phase B: Ranking quality
+- Using the expanded set, change **one** rule at a time and compare hit rate: threshold (0.12), number of results
+  (3), score window (0.8 of best), department weights (1.3 / 0.7), synonym groups.
+- Add a configurable maximum context size (characters) so long chunks cannot produce very long answers.
+- Evaluate BM25 against the current TF-IDF; adopt it only if hit rate improves without breaking isolation.
 
-### Phase 5 --- Improve ranking and context selection
+**Deliverable:** A table of tested ranking changes with kept/rejected decisions.
 
--   Establish a configurable maximum number of chunks and total context
-    size.
--   Review the current threshold (`0.12`), top-six candidate scan and
-    maximum-three selected results using the same evaluation questions.
--   Test title/keyword matches, department weighting, synonym mapping
-    and duplicate-page handling.
--   Change one ranking rule at a time and compare retrieval quality.
--   Preserve source filenames and page references in results.
+### Phase C: Conversation follow-ups (only if required by the internship scope)
+- Chat history is saved but `answer()` ignores it, so "and what about contractors?" has no context.
+- If in scope: use a small recent window (for example the last 2 turns) to expand the query; keep it separate from
+  verified records and never let it widen access.
 
-**Deliverable:** Measured ranking and context-selection improvements.
+**Deliverable:** A decision (implement or defer) with test cases for follow-up questions.
 
-### Phase 6 --- Optional conversation context and advanced retrieval
+### Phase D: Multi-worker and scale readiness
+- Caches are per worker and login throttling is in memory. For several workers, either accept per-worker caches
+  (they stay correct through version stamps) or move throttling to a shared store such as MongoDB or Redis.
+- If the library grows beyond tens of thousands of chunks, evaluate Atlas Search / Vector Search. Keep the
+  authorization filter inside the query and the final Python check.
+- Add a scheduled job to remove expired chat history or old analytics, if retention rules require it.
 
--   Conversation history is saved, but the current `answer()` function
-    does not use it. Add follow-up-question context only if it is part
-    of the required scope.
--   If added, use a small recent window or compact summary, keep it
-    separate from verified organizational records, and never allow it to
-    bypass permissions.
--   Consider BM25, Atlas Search/Vector Search, embeddings or reranking
-    only if evaluation shows that the existing lexical retrieval is
-    insufficient.
+**Deliverable:** Written decision on scaling, with measurements at 20k and 50k chunks.
 
-**Deliverable:** A tested decision to implement or defer optional
-features.
+### Phase E: Engineering hygiene
+- Add a CI job that runs `python tests/run_tests.py` and `python rag/evaluate.py` on every push; fail on any
+  unauthorized retrieval or a drop in hit rate.
+- Add a `Dockerfile` and a short deployment guide (HTTPS reverse proxy, gunicorn, environment variables).
+- Rotate any credentials that have ever been shared in a project archive (see section 6).
 
-## 4. Security requirements
+**Deliverable:** Green CI badge and a one-page deployment guide.
 
--   Apply current role, department, job-role and page-permission rules
-    before retrieval.
--   Never share user-specific cached data between users.
--   Invalidate cached content after edits, deletion, approval changes or
-    visibility changes.
--   Do not allow stale cached content to expose a document a user can no
-    longer access.
--   Keep MongoDB credentials and JWT secrets out of source control and
-    logs.
--   Preserve source IDs and metadata for traceability.
+## 5. Security requirements (still apply to every phase)
 
-## 5. Evaluation and acceptance criteria
+- Apply role, department, job-role and page-permission rules before retrieval.
+- Never share user-specific data through any cache.
+- Reflect edits, deletions, approvals and visibility changes on the next question.
+- Keep MongoDB credentials and the JWT secret out of source control and logs.
+- Preserve source file names and page numbers in every answer.
+- Unauthorized retrievals must stay at zero in the evaluation.
 
-Run the same question set before and after each major change. Include
-questions about profiles, managers, departments, assignments,
-announcements, knowledge entries and uploaded files. Include users from
-different departments/roles and questions that should return no result.
+## 6. Known risks and open items
 
-Track: - Median and p95 response time. - Number of MongoDB records and
-chunks loaded. - Number of chunks tokenized and scored. - Retrieval
-relevance and correct source selection. - Context size and duplicate
-results. - Freshness after document/knowledge changes. - Unauthorized
-retrievals (must remain zero).
+- **Secrets in the project archive:** the uploaded archive contained a `.env` file and application logs. Both are in
+  `.gitignore`, but check that they were never committed or shared, and rotate the Atlas password and `JWT_SECRET`
+  if there is any doubt.
+- **Evidence is from the test stand-in:** Atlas numbers are still to be measured (Phase A).
+- **Lexical retrieval:** TF-IDF with synonym groups cannot match meaning it has no words for. Phase B measures how
+  often this matters before any heavier approach is chosen.
+- **Per-worker state:** caches and login throttling are not shared between processes (Phase D).
+- **Access flags without pages:** *View reports, Edit reports, Manage projects, Billing* are permission flags only;
+  no pages exist for them yet.
 
-**Definition of done:** The optimized system shows measurable reduction
-in repeated processing or database work, maintains or improves retrieval
-quality, reflects content/permission changes correctly, preserves source
-citations, and passes the existing regression tests.
+## 7. Definition of done
 
-## 6. Suggested work order
+The system shows a measured reduction in repeated processing and database work on a real Atlas cluster, keeps or
+improves retrieval quality on the expanded question set, reflects content and permission changes on the next
+question, preserves source citations, has zero unauthorized retrievals, and passes all tests in CI.
 
-1.  Re-run and record the existing test baseline.
-2.  Map the chat and retrieval flow.
-3.  Cache reusable static tokenization/index data with safe
-    invalidation.
-4.  Reduce MongoDB reads and unnecessary fields.
-5.  Improve chunking and metadata handling.
-6.  Tune ranking and context limits.
-7.  Consider conversation history or advanced retrieval only if
-    required.
+## 8. First practical task
 
-## 7. First practical task
-
-Start by running:
-
-``` powershell
+```powershell
 git status
 git branch --show-current
 python tests/run_tests.py
-python rag/selftest.py
+python rag/evaluate.py --scale 40
 ```
 
-Then inspect `answer()` in `rag/engine.py` alongside `rag_context()` in
-`routes/chat.py`. Before changing code, record how many knowledge
-records, users, visible documents and chunks are loaded for a normal
-user and an admin. This gives a concrete baseline for the first
-optimization.
+Expected now: 202 tests passed; hit rate 12/12, profile 4/4, refusals 2/2, unauthorized 0. Then start Phase A by
+adding questions to `CASES` in `rag/evaluate.py` and recording the Atlas baseline.

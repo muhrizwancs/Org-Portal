@@ -53,9 +53,23 @@ class _Result:
         self.__dict__.update(kw)
 
 
+def _project(doc, projection):
+    """Inclusion projection ({field: 1}); _id is kept unless {'_id': 0}. Top-level fields only."""
+    if not projection:
+        return doc
+    keep = {k for k, v in projection.items() if v and k != "_id"}
+    if keep:
+        out = {k: v for k, v in doc.items() if k in keep}
+        if projection.get("_id", 1):
+            out["_id"] = doc["_id"]
+        return out
+    return {k: v for k, v in doc.items() if k not in {k2 for k2, v2 in projection.items() if not v2}}
+
+
 class Cursor:
-    def __init__(self, docs):
+    def __init__(self, docs, projection=None):
         self._docs = docs
+        self._projection = projection
 
     def sort(self, key, direction=1):
         keys = key if isinstance(key, list) else [(key, direction)]
@@ -68,7 +82,7 @@ class Cursor:
         return self
 
     def __iter__(self):
-        return iter(copy.deepcopy(self._docs))
+        return iter(copy.deepcopy([_project(d, self._projection) for d in self._docs]))
 
 
 class Collection:
@@ -96,11 +110,11 @@ class Collection:
     def insert_many(self, docs):
         return _Result(inserted_ids=[self.insert_one(d).inserted_id for d in docs])
 
-    def find(self, flt=None):
-        return Cursor([d for d in self._docs if _match(d, flt)])
+    def find(self, flt=None, projection=None):
+        return Cursor([d for d in self._docs if _match(d, flt)], projection)
 
-    def find_one(self, flt=None, sort=None):
-        cur = self.find(flt)
+    def find_one(self, flt=None, projection=None, sort=None):
+        cur = self.find(flt, projection)
         if sort:
             cur.sort(sort)
         for d in cur:

@@ -19,7 +19,10 @@ gets the HR answer first.
 """
 import datetime as dt
 import math
+import os
 import re
+import threading
+from collections import Counter, OrderedDict
 
 from constants import HOLIDAY_CATEGORY
 from permissions import PERMS
@@ -80,6 +83,55 @@ def fmt_date(d):
     if isinstance(d, str) and d:
         return d[:10]
     return "unknown date"
+
+
+# ---------------------------------------------------------------- reusable (non user-specific) work
+# Tokenizing text is the expensive, repeated part of retrieval. The result depends ONLY on the text,
+# so it is cached by the exact text: edited text is a different key (nothing stale can be served) and
+# access control is unaffected, because visibility is decided before a text ever reaches this cache.
+# Personal records (profile, tasks, manager...) are never cached. Corpus statistics (IDF) are still
+# computed per request from the authorized corpus, so scores are identical with or without the cache.
+_CACHE_MAX = max(100, int(os.getenv("RAG_TOKEN_CACHE_SIZE", "10000") or 10000))
+_CACHE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_STATS = {"hits": 0, "misses": 0}
+
+
+def _build_weights(text):
+    tf = {}
+    for t in tokenize(text):
+        tf[t] = tf.get(t, 0) + 1
+    return {t: 1 + math.log(c) for t, c in tf.items()}
+
+
+def term_weights(text, cacheable=True):
+    """Log-scaled term frequencies for `text` ({term: 1 + ln(count)}). Do not modify the returned dict."""
+    if not cacheable:
+        return _build_weights(text)
+    with _CACHE_LOCK:
+        w = _CACHE.get(text)
+        if w is not None:
+            _CACHE.move_to_end(text)
+            _STATS["hits"] += 1
+            return w
+        _STATS["misses"] += 1
+    w = _build_weights(text)
+    with _CACHE_LOCK:
+        _CACHE[text] = w
+        while len(_CACHE) > _CACHE_MAX:
+            _CACHE.popitem(last=False)
+    return w
+
+
+def cache_stats():
+    with _CACHE_LOCK:
+        return {"entries": len(_CACHE), "max": _CACHE_MAX, **_STATS}
+
+
+def clear_cache():
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _STATS["hits"] = _STATS["misses"] = 0
 
 
 def build_live_docs(user, all_users, ctx=None):
@@ -251,12 +303,13 @@ def answer(query, user, knowledge, all_users=None, ctx=None):
 
     # Personal records carry long lists of details (names, dates, task lines). Those are data, not matching
     # terms, so only the first line of their text is embedded; otherwise longer records would score lower.
-    doc_tokens = [tokenize(f"{d['title']} {d['title']} {d['keywords']} {d['text'].split(chr(10))[0][:200] if d['personal'] else d['text']}")
-                  for d in docs]
-    df = {}
-    for toks in doc_tokens:
-        for t in set(toks):
-            df[t] = df.get(t, 0) + 1
+    # Shared text (knowledge, document chunks) is tokenized once and reused; personal text never is.
+    doc_w = [term_weights(f"{d['title']} {d['title']} {d['keywords']} {d['text'].split(chr(10))[0][:200] if d['personal'] else d['text']}",
+                          cacheable=not d["personal"])
+             for d in docs]
+    df = Counter()
+    for w in doc_w:
+        df.update(w.keys())
     n = len(docs)
     idf = {t: math.log(1 + n / (1 + c)) + 0.5 for t, c in df.items()}
 
@@ -272,8 +325,14 @@ def answer(query, user, knowledge, all_users=None, ctx=None):
     q_vec = embed(q_tokens, idf)
 
     scored = []
-    for d, toks in zip(docs, doc_tokens):
-        s = cosine(q_vec, embed(toks, idf))
+    q_terms = list(q_vec)
+    for d, w in zip(docs, doc_w):
+        # cosine is 0 unless the document shares a term with the question, so skip the rest of the maths
+        if not any(t in w for t in q_terms):
+            scored.append((0.0, d))
+            continue
+        norm = math.sqrt(sum((v * idf.get(t, 1)) ** 2 for t, v in w.items())) or 1.0
+        s = sum(q_vec[t] * w[t] * idf.get(t, 1) for t in q_terms if t in w) / norm
         if first_person and d["personal"]:
             s *= 1.6
         # questions about "the users/team" (not "me") should not be answered with the asker's own profile

@@ -99,20 +99,60 @@ The super admin's own entries are approved immediately. Authors are notified of 
 * Starting knowledge: `rag/seed_knowledge.py` (bump `SEED_VERSION` to refresh built-in entries on the next start)
 * Synonyms and matching: `GROUPS` in `rag/engine.py`
 
+## Performance and caching
+
+Two caches avoid repeating work. Neither one decides who may see anything; access is still computed from MongoDB
+on every question, before retrieval.
+
+* **Term cache (`rag/engine.py`)** keeps the tokenized form of *shared* text (knowledge entries, document chunks),
+  keyed by the exact text. Edited text is a different key, so it can never be stale. Personal records (profile,
+  manager, tasks) are never cached. IDF statistics are still computed per question from the authorized corpus, so
+  scores are identical with or without the cache. Size: `RAG_TOKEN_CACHE_SIZE` (default 10000 entries).
+* **Chunk cache (`rag/chunk_cache.py`)** keeps document chunks so they are not re-read from MongoDB on every
+  question. Each entry is stamped with the document's version, chunk count and indexed flag; replacing a file
+  changes the stamp, so old chunks are never served. Only documents the person is allowed to see are requested.
+  Size: `RAG_CHUNK_CACHE_MAX` (default 20000 chunks).
+* Each worker process has its own caches. The version stamp keeps every copy correct.
+* MongoDB reads are selective: only approved knowledge for the person's audience, only the account fields needed
+  for the admin overview (never password hashes), and only the chunk fields retrieval uses.
+
+Chunks are cut on sentence/line boundaries (about 80 words, one sentence of overlap). A file is limited to 600
+chunks; if a file is longer, the admin sees a note on the document that later content is not searchable.
+
+## Measuring retrieval
+
+`python rag/evaluate.py` runs a fixed question set through the real routes for five different job roles and reports
+document hit rate, correct refusals, **unauthorized retrievals (must be 0)** and latency.
+`python rag/evaluate.py --scale 40` adds 40 synthetic documents (about 6,000 chunks) to measure latency at size.
+Run it before and after any retrieval change. Add your own questions to `CASES` in `rag/evaluate.py`.
+
+## Production
+
+```
+pip install -r requirements-prod.txt
+gunicorn -w 2 -b 0.0.0.0:8000 wsgi:app
+```
+
+`wsgi.py` connects to MongoDB, seeds data and refuses to start with a missing, default or short `JWT_SECRET`
+(`python app.py` applies the same check). `GET /api/health` reports liveness and database reachability.
+Login attempts are throttled per IP address and per account (in memory, per worker). Put the app behind HTTPS.
+
 ## Tests
 
 `python tests/run_tests.py` runs end-to-end checks of the real routes (access control, department and job-role
 isolation, citations, approvals, upgrade from v1) against an in-memory stand-in for MongoDB. No database needed.
-`python rag/selftest.py` prints retrieval results for sample questions.
+`python rag/selftest.py` prints retrieval results for sample questions. `python rag/evaluate.py` measures retrieval
+quality, access isolation and latency (see above).
 
 ## Notes
 
 * Start with `python app.py` (not `flask run`), because startup connects to Atlas and creates the first admin.
 * "Questions (24 h)" in Analytics is a rolling 24 hours, so it does not depend on time zones. The daily chart uses
   the browser's local days.
-* Each question loads the visible document pieces and re-scores them in memory. This is fine for a company
-  handbook library (thousands of pieces). For very large libraries move retrieval to a vector database.
+* Retrieval runs in memory over the pieces the asker may see. Tokenized text and document chunks are cached
+  (see "Performance and caching"), which keeps a question around 50 ms with ~6,000 pieces in the in-memory test
+  database. For libraries far beyond tens of thousands of pieces, move retrieval to a vector database.
 * *View reports, Edit reports, Manage projects, Billing* are still access flags only; no pages exist for them.
 * Free Atlas clusters hold 512 MB, which includes uploaded files.
 * For production: serve over HTTPS (for example behind nginx or a host such as Render), use a strong
-  `JWT_SECRET`, and run with a production server such as `gunicorn` instead of the built-in one.
+  `JWT_SECRET`, and run with gunicorn (see "Production").
